@@ -37,7 +37,7 @@
 ## ✨ Features
 
 - **🏆 Game Variety Badge Booster**: Rapidly cycles through verified Discord titles in parallel batches (e.g. 8 games with 15s hold). Tested and proven to unlock the Mythic **Универсал** badge (9,800+ games).
-- **⏱️ Game Time Multiplier**: Running multiple games concurrently multiplies your Discord gameplay tracking hours (e.g. 8 games × 5 hours = 40 hours credited).
+- **⏳ Hour Farm**: A dedicated tab for farming **Game Time** and Activity marathons in the background without launching heavy games. Because Discord patched multi-game hour multiplication on the server, selected games run one at a time (rotating every 30 min when multiple are picked).
 - **🐧 Multiplatform Support**: Runs natively on both **Windows** (Win32 dummy process window emulation) and **Linux** (`prctl`/`/proc/self/comm` emulation). Note: Discord's database is heavily Windows-oriented — on Linux only **8** games have a native executable, see [Known Limitations](#limitations).
 - **🛡️ 100% Safe & Native**: Zero token extraction, zero memory injection, zero Discord client modifications. Discord naturally detects running games via official OS process inspection APIs.
 - **⚡ Background Process Emulation**: Lightweight dummy engine creating legitimate application processes without stealing focus or interrupting your work.
@@ -58,8 +58,8 @@ Discord tracks two badges for desktop gamers:
 
 2. **Game Time (Время в играх)**:
    - Tracks total playtime hours.
-   - Running parallel dummy processes multiplies tracked hours (e.g. 8x boost).
-   - Use the **Hour farm** tab: pick up to 20 games and they keep running without rotating until you stop them or the timer ends.
+   - Use the **Hour farm** tab: pick one game or several (they rotate one by one every 30 minutes) until you stop the farm or the timer ends.
+   - *Note: Discord patched simultaneous hour multiplication on the server — only 1 hour per real hour is credited regardless of how many games run at once.*
 
 ---
 

@@ -99,7 +99,7 @@ pub struct SpooferConfig {
     pub cooldown_seconds: u64,
     #[serde(default)]
     pub jitter_enabled: bool,
-    /// Farm mode: when non-empty, exactly these games run as one fixed batch.
+    /// Farm mode: when non-empty, these games run one at a time (sequentially).
     #[serde(default)]
     pub farm_game_ids: Vec<String>,
     /// Farm mode time limit; `None` keeps the games running until stopped.

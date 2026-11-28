@@ -75,7 +75,7 @@ jobs:
             - `mimic___VERSION___amd64.deb` — Debian/Ubuntu package
 
             Linux limitation: Discord's database has native executables for only 8 games on Linux, so native mode cannot go past them. See the README for details.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
 
       # The portable build is the same binary the installer wraps, so it is copied

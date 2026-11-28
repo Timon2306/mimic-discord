@@ -6,7 +6,7 @@ use crate::state::{
     ActiveGameInfo, SpooferConfig, SpooferLogEvent, SpooferStatus, SpooferStatusEvent,
     SpooferTickEvent, SpoofMode,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -21,7 +21,8 @@ static DUMMY_EXE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dummy.
 #[cfg(not(windows))]
 static DUMMY_EXE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dummy"));
 
-const MAX_FARM_GAMES: usize = 20;
+/// Rotate farm games every 30 minutes to match Discord's activity heartbeat interval.
+const FARM_ROTATE_SECS: u64 = 30 * 60;
 
 /// Log lines carry no timestamp: the UI stamps them with the PC's local time on arrival.
 pub(crate) fn log_event(app: &AppHandle, level: &str, message: &str) {
@@ -133,12 +134,10 @@ fn select_farm_games(
 ) -> Vec<SpoofableGame> {
     let mut exe_basenames: HashSet<String> = HashSet::new();
     let mut selected: Vec<SpoofableGame> = Vec::new();
+    let by_id: HashMap<&str, &SpoofableGame> = games.iter().map(|g| (g.id.as_str(), g)).collect();
 
     for id in farm_game_ids {
-        if selected.len() >= MAX_FARM_GAMES {
-            break;
-        }
-        let Some(game) = games.iter().find(|g| &g.id == id) else {
+        let Some(game) = by_id.get(id.as_str()) else {
             continue;
         };
 
@@ -161,7 +160,7 @@ fn select_farm_games(
             }
         }
 
-        selected.push(game.clone());
+        selected.push((*game).clone());
     }
 
     selected
@@ -287,9 +286,10 @@ pub async fn run_spoofer(
             .unwrap_or(total_available)
     };
 
-    // A farm is a single batch, so it never rotates to other games.
+    // Farm mode runs one game at a time (sequentially): Discord deduplicates concurrent
+    // hours server-side, so spawning multiple games at once wastes resources.
     let batch_size = if is_farm {
-        total_available
+        1
     } else {
         config.batch_size.clamp(1, 20)
     };
@@ -366,10 +366,22 @@ pub async fn run_spoofer(
     };
 
     let start_message = if is_farm {
-        if is_russian() {
-            format!("Старт фарма: {} игр без смены.", target_count)
+        if total_available == 1 {
+            if is_russian() {
+                format!("Старт фарма: 1 игра ({}).", pool[0].name)
+            } else {
+                format!("Farm started: 1 game ({}).", pool[0].name)
+            }
+        } else if is_russian() {
+            format!(
+                "Старт фарма: {} игр по очереди (смена каждые 30 мин).",
+                total_available
+            )
         } else {
-            format!("Farm started: {} games with no rotation.", target_count)
+            format!(
+                "Farm started: {} games sequentially (rotating every 30 min).",
+                total_available
+            )
         }
     } else if is_russian() {
         format!(
@@ -385,12 +397,24 @@ pub async fn run_spoofer(
     log_event(&app, "info", &start_message);
 
     let start_time = Instant::now();
+    let farm_total_limit = if is_farm {
+        config.farm_duration_secs.map(Duration::from_secs)
+    } else {
+        None
+    };
+    let mut farm_active_elapsed = Duration::ZERO;
+    let mut farm_index = 0usize;
+    let mut consecutive_farm_failures = 0usize;
     let mut processed_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
     let mut batch_counter = 0usize;
 
-    while processed_count < target_count && !pool.is_empty() {
+    while if is_farm {
+        !pool.is_empty() && farm_total_limit.map_or(true, |limit| farm_active_elapsed < limit)
+    } else {
+        processed_count < target_count && !pool.is_empty()
+    } {
         if cancel_flag.load(Ordering::SeqCst) {
             log_event(
                 &app,
@@ -404,7 +428,7 @@ pub async fn run_spoofer(
         }
 
         // Smart Cooldown Manager
-        if config.cooldown_enabled && batch_counter > 0 && batch_counter % config.cooldown_every_n_batches == 0 {
+        if !is_farm && config.cooldown_enabled && batch_counter > 0 && batch_counter % config.cooldown_every_n_batches == 0 {
             let cooldown_message = if is_russian() {
                 format!(
                     "Кулдаун: пауза {} сек для защиты от рейтлимитов Discord...",
@@ -473,36 +497,44 @@ pub async fn run_spoofer(
         }
 
         let mut current_batch: Vec<SpoofableGame> = Vec::new();
-        let mut active_exe_basenames: HashSet<String> = HashSet::new();
-        let mut indices_to_remove: Vec<usize> = Vec::new();
+        let current_farm_pos = if is_farm {
+            let pos = farm_index;
+            current_batch.push(pool[farm_index].clone());
+            farm_index = (farm_index + 1) % pool.len();
+            pos + 1
+        } else {
+            let mut active_exe_basenames: HashSet<String> = HashSet::new();
+            let mut indices_to_remove: Vec<usize> = Vec::new();
 
-        for (idx, game) in pool.iter().enumerate() {
-            if current_batch.len() >= batch_size || (processed_count + current_batch.len()) >= target_count {
-                break;
-            }
-
-            if game.method == SpoofMethod::Process {
-                if let Some(rel) = &game.rel_path {
-                    let exe_name = Path::new(rel)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-
-                    if !exe_name.is_empty() && active_exe_basenames.contains(&exe_name) {
-                        continue;
-                    }
-
-                    active_exe_basenames.insert(exe_name);
+            for (idx, game) in pool.iter().enumerate() {
+                if current_batch.len() >= batch_size || (processed_count + current_batch.len()) >= target_count {
+                    break;
                 }
+
+                if game.method == SpoofMethod::Process {
+                    if let Some(rel) = &game.rel_path {
+                        let exe_name = Path::new(rel)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+
+                        if !exe_name.is_empty() && active_exe_basenames.contains(&exe_name) {
+                            continue;
+                        }
+
+                        active_exe_basenames.insert(exe_name);
+                    }
+                }
+
+                current_batch.push(game.clone());
+                indices_to_remove.push(idx);
             }
 
-            current_batch.push(game.clone());
-            indices_to_remove.push(idx);
-        }
-
-        for idx in indices_to_remove.into_iter().rev() {
-            pool.swap_remove(idx);
-        }
+            for idx in indices_to_remove.into_iter().rev() {
+                pool.swap_remove(idx);
+            }
+            0
+        };
 
         if current_batch.is_empty() {
             break;
@@ -655,7 +687,13 @@ pub async fn run_spoofer(
             config.hold_duration_secs
         };
         let hold_duration = if is_farm {
-            config.farm_duration_secs.map(Duration::from_secs)
+            let remaining_total = farm_total_limit.map(|limit| limit.saturating_sub(farm_active_elapsed));
+            if pool.len() <= 1 {
+                remaining_total
+            } else {
+                let slice = Duration::from_secs(FARM_ROTATE_SECS);
+                Some(remaining_total.map_or(slice, |rem| rem.min(slice)))
+            }
         } else {
             Some(Duration::from_secs(hold_secs.clamp(3, 3600)))
         };
@@ -678,11 +716,20 @@ pub async fn run_spoofer(
         let _ = app.emit(
             "spoofer_tick",
             SpooferTickEvent {
-                current_index: processed_count,
+                current_index: if is_farm { current_farm_pos } else { processed_count },
                 total_games: target_count,
                 active_batch: active_batch_info.clone(),
-                elapsed_secs,
-                estimated_remaining_secs,
+                elapsed_secs: if is_farm {
+                    farm_active_elapsed.as_secs()
+                } else {
+                    elapsed_secs
+                },
+                estimated_remaining_secs: if is_farm {
+                    farm_total_limit
+                        .map_or(0, |limit| limit.saturating_sub(farm_active_elapsed).as_secs())
+                } else {
+                    estimated_remaining_secs
+                },
                 games_per_minute: games_per_sec * 60.0,
                 succeeded_count,
                 failed_count,
@@ -700,7 +747,23 @@ pub async fn run_spoofer(
             })
             .collect();
 
-        let batch_message = if is_russian() {
+        let batch_message = if is_farm {
+            if is_russian() {
+                format!(
+                    "Фарм ({}/{}): {}",
+                    current_farm_pos,
+                    total_available,
+                    batch_titles.join(", ")
+                )
+            } else {
+                format!(
+                    "Farming ({}/{}): {}",
+                    current_farm_pos,
+                    total_available,
+                    batch_titles.join(", ")
+                )
+            }
+        } else if is_russian() {
             format!(
                 "Активный батч ({}/{}): {}",
                 processed_count + current_batch.len(),
@@ -720,7 +783,8 @@ pub async fn run_spoofer(
         // Hold processes and RPC sessions for the duration
         let mut hold_start = Instant::now();
         let mut last_farm_tick = Instant::now();
-        while hold_duration.map_or(true, |limit| hold_start.elapsed() < limit) {
+        let farm_launch_failed = is_farm && spawned_processes.is_empty() && active_rpc_sessions.is_empty();
+        while !farm_launch_failed && hold_duration.map_or(true, |limit| hold_start.elapsed() < limit) {
             if cancel_flag.load(Ordering::SeqCst) {
                 break;
             }
@@ -744,21 +808,25 @@ pub async fn run_spoofer(
                     }
                 });
 
-                let held = hold_start.elapsed();
+                let total_held = farm_active_elapsed + hold_start.elapsed();
                 let _ = app.emit(
                     "spoofer_tick",
                     SpooferTickEvent {
-                        current_index: processed_count,
+                        current_index: current_farm_pos,
                         total_games: target_count,
                         active_batch: active_batch_info.clone(),
-                        elapsed_secs: held.as_secs(),
-                        estimated_remaining_secs: hold_duration
-                            .map_or(0, |limit| limit.saturating_sub(held).as_secs()),
+                        elapsed_secs: total_held.as_secs(),
+                        estimated_remaining_secs: farm_total_limit
+                            .map_or(0, |limit| limit.saturating_sub(total_held).as_secs()),
                         games_per_minute: 0.0,
                         succeeded_count,
                         failed_count,
                     },
                 );
+
+                if active_batch_info.is_empty() {
+                    break;
+                }
             }
 
             if pause_flag.load(Ordering::SeqCst) {
@@ -834,9 +902,26 @@ pub async fn run_spoofer(
         }
 
         processed_count += current_batch.len();
+        if is_farm {
+            farm_active_elapsed += hold_start.elapsed();
+            if farm_launch_failed {
+                consecutive_farm_failures += 1;
+            } else {
+                consecutive_farm_failures = 0;
+            }
+        }
+
+        let farm_exhausted = is_farm && consecutive_farm_failures >= pool.len();
+        let has_more_work = if is_farm {
+            !farm_exhausted
+                && farm_total_limit.map_or(true, |limit| farm_active_elapsed < limit)
+                && !(pool.len() <= 1 && active_batch_info.is_empty())
+        } else {
+            processed_count < target_count && !pool.is_empty()
+        };
 
         // Brief breather between batches to let the OS process table and Discord process watcher settle cleanly
-        if !cancel_flag.load(Ordering::SeqCst) && processed_count < target_count && !pool.is_empty() {
+        if !cancel_flag.load(Ordering::SeqCst) && has_more_work {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
@@ -863,18 +948,29 @@ pub async fn run_spoofer(
         let _ = app.emit(
             "spoofer_tick",
             SpooferTickEvent {
-                current_index: processed_count,
+                current_index: if is_farm { current_farm_pos } else { processed_count },
                 total_games: target_count,
                 active_batch: Vec::new(),
-                elapsed_secs,
-                estimated_remaining_secs,
+                elapsed_secs: if is_farm {
+                    farm_active_elapsed.as_secs()
+                } else {
+                    elapsed_secs
+                },
+                estimated_remaining_secs: if is_farm {
+                    farm_total_limit
+                        .map_or(0, |limit| limit.saturating_sub(farm_active_elapsed).as_secs())
+                } else {
+                    estimated_remaining_secs
+                },
                 games_per_minute: games_per_sec * 60.0,
                 succeeded_count,
                 failed_count,
             },
         );
 
-        if cancel_flag.load(Ordering::SeqCst) {
+        if cancel_flag.load(Ordering::SeqCst)
+            || (is_farm && (farm_exhausted || (pool.len() <= 1 && active_batch_info.is_empty())))
+        {
             break;
         }
     }
@@ -899,9 +995,9 @@ pub async fn run_spoofer(
     let total_elapsed = start_time.elapsed().as_secs();
     if is_farm {
         let message = if is_russian() {
-            format!("Фарм завершён: {} игр, {} сек.", processed_count, total_elapsed)
+            format!("Фарм завершён: {} сессий, {} сек.", processed_count, total_elapsed)
         } else {
-            format!("Farm finished: {} games, {} sec.", processed_count, total_elapsed)
+            format!("Farm finished: {} sessions, {} sec.", processed_count, total_elapsed)
         };
         log_event(&app, "info", &message);
     } else if final_status == SpooferStatus::Finished {
